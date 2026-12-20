@@ -151,7 +151,7 @@ async def compare(agent, args):
 async def switch_to_review(agent):
     """A fourth generation is optional. A successful exit is never a sign-off."""
     bench=agent.bench
-    if (LIMIT is not NEON or bench.step!=3 or not bench.parsed or
+    if (bench.step!=3 or not bench.parsed or
         not bench.result.startswith("exit code 0\n") or not bench.names or
         bench.archive or len(bench.names)>12 or agent.ledger.warning or
         any(Path(name).suffix.casefold() in {".zip",".tar",".gz",".tgz",".7z",".rar",".bz2",".xz"}

@@ -45,16 +45,17 @@ async def trial(root):
         obj.result="exit code 0\nOK" if succeeded else "exit code 1\nfailed"
         obj.parsed=parsed
         obj.archive="parts.zip" if packed else ""
-        agent.ledger.calls=61
-        assert obj.due(agent.ledger,6000)==(step<4)
+        calls=harness.LIMIT.build_actions[-1]
+        agent.ledger.calls=calls
+        assert obj.due(agent.ledger,0)==(step<4)
         assert await harness.switch_to_review(agent) is expect
-        assert obj.ready is expect and agent.ledger.calls==61+int(expect)
+        assert obj.ready is expect and agent.ledger.calls==calls+int(expect)
         assert len(agent.messages)==1+int(expect)
         if expect:
             assert "independent review" in agent.messages[-1]["content"]
-            assert not obj.due(agent.ledger,6000)
+            assert not obj.due(agent.ledger,0)
         else:
-            assert obj.due(agent.ledger,6000)==(step<4)
+            assert obj.due(agent.ledger,0)==(step<4)
     await use()  # absent second member
     g.write_text("TBD",encoding="utf8")
     await use()  # unfinished report
@@ -71,11 +72,18 @@ async def trial(root):
     await use()  # malformed
     f.write_text("code,qty\nX,9999999\n",encoding="utf8")
     await use(True)  # deliberately wrong amount, still requires independent review
-    print("PASS review decision, 14 cases, 5 live file probes")
+    assert sess.requests==5
 
 async def main():
     await serve.client.close()
-    with TemporaryDirectory(prefix="example-") as td:
-        await trial(Path(td))
+    limit=harness.LIMIT
+    try:
+        for profile in (harness.LOCAL,harness.NEON):
+            harness.LIMIT=profile
+            with TemporaryDirectory(prefix="example-") as td:
+                await trial(Path(td))
+    finally:
+        harness.LIMIT=limit
+    print("PASS review decision on both profiles, 14 cases and 5 file probes per profile")
 
 if __name__=="__main__":asyncio.run(main())
