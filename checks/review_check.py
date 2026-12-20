@@ -73,6 +73,24 @@ async def trial(root):
     f.write_text("code,qty\nX,9999999\n",encoding="utf8")
     await use(True)  # deliberately wrong amount, still requires independent review
     assert sess.requests==5
+    # Ambiguous labels or fields cannot justify giving up a repair slot.
+    for sample,expected in (
+        ("code, code\nA,B\n",False),
+        (",qty\nX,2\n",False),
+        ('code,qty\nX,"2\n',False),
+        ("code,qty\n"+"X,1\n"*10001+"Y,1,2\n",False),
+        ("code,qty\n"+"X,1\n"*100001,False),  # incompletely inspected
+        ('code,qty\n"line 1,\nline 2",1\n',True),
+    ):
+        f.write_text(sample,encoding="utf8")
+        await use(expected)
+    j=root/"table.json"
+    sess.files[0]=j
+    j.write_text('{"group":{"qty":3,"qty":4}}',encoding="utf8")
+    await use()
+    j.write_text('[{"qty":3},{"qty":4}]',encoding="utf8")
+    await use(True)
+    assert sess.requests==13
 
 async def main():
     await serve.client.close()
@@ -84,6 +102,6 @@ async def main():
                 await trial(Path(td))
     finally:
         harness.LIMIT=limit
-    print("PASS review decision on both profiles, 14 cases and 5 file probes per profile")
+    print("PASS review decision on both profiles, 22 cases and 13 file probes per profile")
 
 if __name__=="__main__":asyncio.run(main())

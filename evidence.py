@@ -20,6 +20,13 @@ def _strict_number(s):
     raise ValueError("non-finite number: " + s[:24])
 
 
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate field name in JSON object")
+    return obj
+
+
 def _ooxml(z, kind):
     names = z.namelist()
     if len(names) > 18000 or sum(i.file_size for i in z.infolist()) > 224 * 1024**2:
@@ -156,13 +163,19 @@ def probe(path):
                 raise ValueError("check PDF header and end marker")
             result.update(_pdf(p,size))
         elif kind in (".csv", ".tsv"):
+            if size > 16 * 1024**2:
+                return {**result, "check": "partial", "note": "large table; check all rows separately"}
             with p.open("r", encoding="utf-8-sig", newline="") as stream:
-                rd = csv.reader(stream, delimiter="," if kind == ".csv" else "\t")
-                header = next(rd)
-                lens = collections.Counter(len(row) for row in itertools.islice(rd, 10001))
-                result.update(columns=len(header), sampled_rows=sum(lens.values()), widths=dict(lens.most_common(4)))
-                if not lens or any(k != len(header) for k in lens) or len(header) != len(set(header)):
-                    result.update(check="inspect", note="empty, ragged rows, or duplicate headers")
+                rd = csv.reader(stream, delimiter="," if kind == ".csv" else "\t", strict=True)
+                header = [field.strip() for field in next(rd, [])]
+                lens = collections.Counter(len(row) for row in itertools.islice(rd, 100001))
+                n = sum(lens.values())
+                result.update(columns=len(header), sampled_rows=n, widths=dict(lens.most_common(4)))
+                if (not lens or not header or not all(header) or any(k != len(header) for k in lens)
+                        or len(header) != len(set(header))):
+                    result.update(check="inspect", note="empty table, ragged rows or ambiguous headings")
+                elif n > 100000:
+                    result.update(check="partial", note="large table; check all rows separately")
         elif kind in (".json", ".geojson", ".py", ".txt", ".md", ".ifc", ".svg", ".xml"):
             if size > 16 * 1024**2:
                 return {**result, "check": "partial", "note": "large text; use a streaming validator"}
@@ -170,7 +183,7 @@ def probe(path):
             if not s.strip():
                 raise ValueError("whitespace only")
             if kind in (".json", ".geojson"):
-                obj = json.loads(s, parse_constant=_strict_number)
+                obj = json.loads(s, parse_constant=_strict_number, object_pairs_hook=_unique_fields)
                 result.update(root=type(obj).__name__)
                 if isinstance(obj, (dict, list)):
                     result["count"] = len(obj)
