@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: caliper-checker
-model_api: google-cloud/gemma-4-26b
+name: caliper-q1227
+model_api: openai-compatible/qwen35-4b
+model_base_url: https://llm.example.org/v1
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
