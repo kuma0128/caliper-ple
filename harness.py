@@ -115,6 +115,9 @@ def guide(with_detail):
   use it as a roster. Include only groups known to require a row. A missing
   item in a covered group still needs a separate check. Distinguish repeated
   views from additional items.
+* For linked records, test the links on the saved result. Derive a bound
+  from a chain of dependencies and compare it to the claimed outcome.
+  State which rules make that bound valid, including any allowed overlap.
 * A program exit, a balanced total and an intact file are different checks.
   Reread the final output in its native format. Verify the requested units,
   coordinate system, stable identifiers, sheet references and required fields.
