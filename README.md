@@ -16,7 +16,7 @@ The model declared in [submission.yaml](submission.yaml) selects the budget. The
 
 - `crosscheck` compares two physical quantities in compatible units with a specified tolerance.
 - `reconcile` compares sums or counts from separate CSV or TSV extracts by an explicit key. An optional register identifies required groups. A missing item inside a covered group can escape every comparison.
-- `inspect_outputs` checks file structure. With PyMuPDF it samples up to five PDF pages for uniform output and clipped text. A readable file can still contain the wrong answer.
+- `inspect_outputs` checks file structure. With PyMuPDF it samples up to five PDF pages for uniform output and clipped text. For Python it compiles without execution and flags a few unfinished entry points. A readable file can still contain the wrong answer.
 
 ## Reproduce the checks
 
@@ -26,7 +26,7 @@ Run the following from this repository’s root on Linux using [uv](https://docs
 set -eu
 unset MODEL_NAME MODEL_API_KEY MODEL_PROXY_KEY
 for t in contract folio_check dispatch_check review_check sheet_check print_check \
-         coverage_control quantity_control repair_check focus_check publish_check \
+         coverage_control quantity_control repair_check focus_check publish_check entry_check \
          continuation_check resilience_check origin_check window_check \
          blind_check fresh_check transfer_check
 do
@@ -59,6 +59,10 @@ done
 
 `transfer_check` labels the current module A and the reference B. It reports paired wins for **B**. `quantity_control` injects errors after extraction. Comparing grand totals caught 200 of 700 errors. Grouping by revision, sheet, zone, item and unit caught 600. In `coverage_control`, an independent register exposed all 100 jointly missing sheets and none of the 100 jointly missing items on sheets that were still represented.
 
+### What compilation misses
+
+In `entry_check`, parsing alone rejected one of 17 deliberately unfinished examples. Compilation plus a check for simple stubs flagged 15. The other two included an assignment that never published a result and a call inside an assignment. Two of 15 working examples also drew warnings because their authors left redundant `pass` statements. These cases illustrate boundaries of the check. Use a separate input, invoke the program through the required interface and inspect the result.
+
 ## Competition kit
 
 Place [the kit](https://github.com/google-research/ple/tree/40357c967e22240509792623c54ffd4a61e044d3) in `ple` beside this checkout, named `caliper-ple`. Use Docker on Linux or WSL 2. Configure a compatible [endpoint](https://github.com/google-research/ple/tree/40357c967e22240509792623c54ffd4a61e044d3/docs/models.md) outside this repository. Keep keys, project inputs and ungraded trajectories private. Inference may incur provider charges.
@@ -74,4 +78,4 @@ For another [development run](https://github.com/google-research/ple/tree/40357c
 
 ## License
 
-Apache-2.0 applies to the code. `serve.py` adapts [Google’s sample](https://github.com/google-research/ple/tree/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/sample_submissions/local-model). `taskbridge.py` retains its original notice. The project data remain subject to the competition and dataset terms.
+[Apache-2.0](LICENSE) applies to the code. Original documentation and figures are available under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). `serve.py` adapts [Google’s sample](https://github.com/google-research/ple/tree/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/sample_submissions/local-model). `taskbridge.py` retains its original notice. The project data remain subject to the competition and dataset terms.

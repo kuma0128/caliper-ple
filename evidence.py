@@ -16,6 +16,62 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 
+def _python(s):
+    """Compile without importing. Suggest inspection of a direct entry point.
+
+    A program can legitimately finish with pass after doing all its work.
+    This is a request for an execution check, never an inferred grade.
+    """
+    tree = ast.parse(s)
+    compile(tree, "<deliverable>", "exec", dont_inherit=True)
+    basic = {"note": "compiled only. Run an independent case and verify its output."}
+
+    def empty(node):
+        if isinstance(node, ast.Pass):
+            return True
+        return (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                and (isinstance(node.value.value, str) or node.value.value is Ellipsis))
+
+    if all(empty(stmt) for stmt in tree.body):
+        return {"check": "inspect", "note": "No executable work found. Check the required interface."}
+
+    def main_guard(expr):
+        if not (isinstance(expr, ast.Compare) and len(expr.ops) == 1
+                and isinstance(expr.ops[0], ast.Eq)):
+            return False
+        a, b = expr.left, expr.comparators[0]
+        if isinstance(b, ast.Name):
+            a, b = b, a
+        return (isinstance(a, ast.Name) and a.id == "__name__"
+                and isinstance(b, ast.Constant) and b.value == "__main__")
+
+    # Limit inspection to top-level calls and direct calls under a main guard.
+    # A library can include abstract methods, protocol stubs and unused helpers.
+    functions = {}
+    for item in tree.body:
+        if isinstance(item, ast.FunctionDef):
+            functions[item.name] = item
+        body = item.body if isinstance(item, ast.If) and main_guard(item.test) else (item,)
+        for stmt in body:
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Name)):
+                continue
+            func = functions.get(stmt.value.func.id)
+            if not func or func.decorator_list:
+                continue
+            end = func.body[-1]
+            if isinstance(end, ast.Raise):
+                exc = end.exc.func if isinstance(end.exc, ast.Call) else end.exc
+                if not isinstance(exc, ast.Name) or exc.id != "NotImplementedError":
+                    continue
+            elif not empty(end) or (len(func.body) > 1 and not isinstance(end, ast.Pass)
+                                    and not all(empty(node) for node in func.body)):
+                continue
+            return {"check": "inspect", "line": end.lineno,
+                    "note": "Possible unfinished entry point. Run a separate case and verify the required result."}
+    return basic
+
+
 def _strict_number(s):
     raise ValueError("non-finite number: " + s[:24])
 
@@ -190,8 +246,7 @@ def probe(path):
                     if not obj:
                         result.update(check="inspect", note="empty root")
             elif kind == ".py":
-                ast.parse(s)
-                result["note"] = "syntax only; run on an independent case"
+                result.update(_python(s))
             elif kind == ".ifc":
                 if not s.lstrip().startswith("ISO-10303-21;") or "END-ISO-10303-21;" not in s[-1024:]:
                     raise ValueError("IFC STEP markers missing")
