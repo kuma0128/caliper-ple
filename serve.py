@@ -71,6 +71,10 @@ MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 4
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# One pause per session after a main turn has used up RETRY_WAITS (turn()).
+COOLDOWN_SEC = 60
+# the answer when the model fails before it has written any text
+NO_ANSWER = "(stopped: the model stopped answering before the work was finished)"
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -331,6 +335,11 @@ def unique_name(name: str, taken: Any) -> str:
   return candidate
 
 
+def response_body(text: str) -> str:
+  """Remove reasoning tags while preserving model-generated line breaks."""
+  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S)
+
+
 def visible(text: str) -> str:
   """Strips `<think>...</think>` reasoning blocks from `text`.
 
@@ -340,7 +349,7 @@ def visible(text: str) -> str:
   Returns:
     The trimmed response text with inline `<think>` blocks removed.
   """
-  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+  return response_body(text).strip()
 
 
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
@@ -801,6 +810,21 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+def transient(error: openai.OpenAIError) -> bool:
+  """Checks whether a failed model call may succeed if sent again unchanged.
+
+  Args:
+    error: The error a model call raised.
+
+  Returns:
+    `True` for a connection error, a timeout, a cut stream, or a status that
+    asks for a retry; `False` for a client error.
+  """
+  if isinstance(error, openai.APIStatusError):
+    return error.status_code in (408, 409, 429) or error.status_code >= 500
+  return isinstance(error, (openai.APIError, StreamCut))
+
+
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
 
@@ -808,7 +832,8 @@ class Agent:
     self.session = session
     self.ledger = caliper.Ledger()
     self.bench = rework.Rework(session.instruction, visible)
-    self.tools = list(TOOLS) + caliper.definitions(tool)
+    self.with_detail = harness.visual_for(session.instruction)
+    self.tools = list(TOOLS) + caliper.definitions(tool, self.with_detail)
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
@@ -825,6 +850,7 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self.cooled = False  # whether turn() has used the session's one cooldown
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -848,11 +874,11 @@ class Agent:
                 workdir=self.session.workdir,
                 mcp=mcp,
                 minutes=min(harness.LIMIT.seconds//60,int(left / 60)) if left else harness.LIMIT.seconds//60,
-            ) + caliper.GUIDE + harness.guide(),
+            ) + caliper.GUIDE + harness.guide(self.with_detail),
         },
         {"role": "user", "content": self.session.instruction},
     ]
-    if len(self.session.instruction)>180 and (left is None or left>180):
+    if (self.bench.names or len(self.session.instruction)>180) and (left is None or left>180):
       try:
         await self.bench.begin(self)
         await self.session.log(f"project index active: {bool(self.bench.sources)}")
@@ -875,7 +901,7 @@ class Agent:
               continue
             prompt = await self.bench.request(self)
             if prompt:
-              script = await self.bench.fabricate(self, prompt, visible)
+              script = await self.bench.fabricate(self, prompt, response_body)
               report = await self.bench.run(self, script)
               self.ledger.calls += 1
               self.messages.append({"role": "user", "content": report})
@@ -886,11 +912,13 @@ class Agent:
               if max(self.prompt_tokens, self.estimate_prompt_tokens()) > self.compact_at():
                 await self.compact()
               continue
-          except (ValueError, RuntimeError, OSError, taskbridge.TaskError) as exc:
+          except (ValueError, RuntimeError, OSError, taskbridge.TaskError,
+                  openai.OpenAIError) as exc:
             self.bench.ready = True
-            self.messages.append({"role": "user", "content": "Production helper unavailable: "
-                                  +type(exc).__name__+". Use normal tools to finish the work."})
-        reply = await self.complete(head=head)
+            self.messages.append({
+                "role": "user", "content": self.bench.recover(type(exc).__name__)
+            })
+        reply = await self.turn(head)
       except OutOfTime:
         return await self.finish(
             "Time is almost up, and the model is not answering."
@@ -898,6 +926,12 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      # turn() has retried what is worth retrying, so the summary gets one try
+      except openai.OpenAIError:
+        return (
+            await self.finish("The model service is failing.", waits=())
+            or NO_ANSWER
+        )
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -921,7 +955,9 @@ class Agent:
               ),
           })
           continue
-        followup = self.ledger.review(text) if visible(reply.text) else ""
+        followup = ""
+        if visible(reply.text):
+          followup = await self.bench.delivery_warning(self) or self.ledger.review(text)
         if followup:
           self.messages.append({"role": "user", "content": followup})
           nudges, head = 0, ""
@@ -961,11 +997,55 @@ class Agent:
       if max(self.prompt_tokens, self.estimate_prompt_tokens()) > self.compact_at():
         await self.compact()
 
-  async def finish(self, why: str) -> str:
+  async def turn(self, head: str) -> Reply:
+    """Completes one main turn, with at most one cooldown per session.
+
+    When `complete()` has used up its retries on a transient error, waits
+    `COOLDOWN_SEC` and sends the turn once more, without a second retry
+    sequence. Skips the cooldown when a budget is spent or when it would leave
+    less than `COOLDOWN_SEC` of work time.
+
+    Args:
+      head: Prefix text from a prior length-truncated reply, or `""`.
+
+    Returns:
+      The completed `Reply` object.
+
+    Raises:
+      OutOfTime, CutOff: As `complete()` does.
+      openai.OpenAIError: If the turn failed for good.
+    """
+    try:
+      return await self.complete(head=head)
+    except openai.OpenAIError as exc:
+      left = self.session.time_left()
+      spare = harness.LIMIT.seconds - harness.LIMIT.elapsed(self.ledger)
+      if left is not None:
+        spare = min(spare, left - self.finish_margin)
+      cool = (
+          not self.cooled
+          and transient(exc)
+          and spare >= 2 * COOLDOWN_SEC
+          and not harness.LIMIT.close(self.ledger)
+      )
+      await self.session.log(
+          f"model turn failed ({type(exc).__name__}); "
+          + (f"once more in {COOLDOWN_SEC}s" if cool else "finishing")
+      )
+      if not cool:
+        raise
+    self.cooled = True
+    await asyncio.sleep(COOLDOWN_SEC)
+    return await self.complete(head=head, waits=())
+
+  async def finish(
+      self, why: str, waits: tuple[int, ...] = RETRY_WAITS
+  ) -> str:
     """Prompts the model for a final summary without tools when time is up.
 
     Args:
       why: Reason string prepended to the wrap-up prompt.
+      waits: Seconds to wait before each retry of the summary call.
 
     Returns:
       The final summary text, falling back to `self.session.final_message`.
@@ -986,7 +1066,9 @@ class Agent:
     try:
       text = visible(
           (
-              await self.complete(tool_choice="none", reserve=reserve, head="")
+              await self.complete(
+                  tool_choice="none", reserve=reserve, head="", waits=waits
+              )
           ).text
       )
     except (CutOff, openai.OpenAIError, OutOfTime):
@@ -1099,6 +1181,7 @@ class Agent:
       tool_choice: str = "auto",
       reserve: float | None = None,
       head: str | None = None,
+      waits: tuple[int, ...] = RETRY_WAITS,
   ) -> Reply:
     """Streams one model completion with retries and context-limit recovery.
 
@@ -1110,6 +1193,8 @@ class Agent:
       tool_choice: OpenAI `tool_choice` value (`"auto"` or `"none"`).
       reserve: Seconds before the task deadline at which to cut off the call.
       head: Prefix text from a prior length-truncated reply, if continuing.
+      waits: Seconds to wait before each retry of a transient error; `()` for a
+        single attempt.
 
     Returns:
       The completed `Reply` object.
@@ -1124,7 +1209,7 @@ class Agent:
         reason.
     """
     reserve = self.finish_margin if reserve is None else reserve
-    waits = iter(RETRY_WAITS)
+    pauses = iter(waits)
     while True:
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
@@ -1135,7 +1220,7 @@ class Agent:
       except openai.APIStatusError as exc:
         if exc.status_code == 400 and await self.remedy(str(exc)):
           continue
-        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+        if not transient(exc):
           raise
         failure = exc
       except StreamBadRequest as exc:
@@ -1145,18 +1230,18 @@ class Agent:
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
-      wait = next(waits, None)
+      wait = next(pauses, None)
       if wait is None:
         raise failure
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
-            f"model call failed ({str(failure)[:300]}); no time left to wait"
+            f"model call failed ({type(failure).__name__}); no time left to wait"
             f" {wait}s"
         )
-        raise OutOfTime(str(failure)[:300]) from failure
+        raise OutOfTime(type(failure).__name__) from failure
       await self.session.log(
-          f"model call failed ({str(failure)[:300]}); again in {wait}s"
+          f"model call failed ({type(failure).__name__}); again in {wait}s"
       )
       await asyncio.sleep(wait)
 
@@ -1519,12 +1604,14 @@ class Agent:
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
-    self.ledger.output_tokens += reply.usage.completion_tokens or 0
     self.prompt_tokens = reply.usage.prompt_tokens or 0
     await self.report(reply)
 
   async def report(self, reply: Reply) -> None:
-    """Reports token usage from `reply` to the evaluator session if present.
+    """Counts token usage from `reply` in the ledger and reports it, if present.
+
+    The only place that counts generated tokens: `record()` calls it for each
+    completion and `compact()` for its notes, once per reply.
 
     Args:
       reply: Completed `Reply` whose `usage` should be reported.
@@ -1532,6 +1619,7 @@ class Agent:
     usage = reply.usage
     if usage is None:
       return
+    self.ledger.output_tokens += usage.completion_tokens or 0
     cached = (
         getattr(
             getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0
@@ -1547,6 +1635,9 @@ class Agent:
       result = await self.ledger.act(self, name, args)
       if result is None:
         result = await self.standard_tool(name, args)
+    except (openai.OpenAIError, OutOfTime, taskbridge.TaskError) as exc:
+      # A failed auxiliary request need not stop the primary investigation.
+      result = f"error: tool call failed ({type(exc).__name__}). Use the other tools."
     except (TypeError, ValueError, RuntimeError, OSError) as exc:
       result = f"error: {type(exc).__name__}: {str(exc)[:400]}"
     result = clip(result, 12500 if harness.LIMIT is harness.NEON else 6100)
@@ -1554,7 +1645,7 @@ class Agent:
     return self.ledger.observe(name, args, result)
 
   async def standard_tool(self, name: str, args: dict[str, Any]) -> str:
-    """Dispatches a tool call by `name` and returns its clipped text output.
+    """Dispatches a tool call by `name`; `run_tool` clips the text it returns.
 
     Args:
       name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
@@ -1573,7 +1664,7 @@ class Agent:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
+        return await server.call(t["name"], args)
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       handler = {
@@ -1583,7 +1674,7 @@ class Agent:
           "edit_file": self.edit_file,
       }.get(name)
       return (
-          clip(await handler(**args))
+          await handler(**args)
           if handler
           else f"error: there is no tool named {name}"
       )
@@ -1632,9 +1723,14 @@ class Agent:
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )
     note = " (timed out)" if result.get("timed_out") else ""
+    cut = (
+        "\n[the bridge truncated this output; save it to a file and read parts]"
+        if result.get("truncated")
+        else ""
+    )
     return (
         "exit code"
-        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}{cut}"
     )
 
   async def read_file(self, path: str) -> str:
@@ -1771,10 +1867,9 @@ class Agent:
           "none",
           self.finish_margin,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
-      await self.session.log(
-          f"context: notes failed ({str(exc)[:200] or 'out of time'})"
-      )
+    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
+      # the type only: an endpoint's message can quote the conversation
+      await self.session.log(f"context: notes failed ({type(exc).__name__})")
       return bool(cuts)
     await self.report(notes)
     if notes.finish is None:

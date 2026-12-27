@@ -42,6 +42,9 @@ async def trial(root):
             assert len(obj.names)==len(brief.split())
         else:
             obj.names=list(map(str,sess.files))
+        # Test integrity here. The origin suite covers real before/after probes.
+        from unittest.mock import AsyncMock
+        obj.altered=AsyncMock(return_value=True)
         obj.result="exit code 0\nOK" if succeeded else "exit code 1\nfailed"
         obj.parsed=parsed
         obj.archive="parts.zip" if packed else ""

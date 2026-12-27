@@ -14,6 +14,7 @@ from pathlib import Path
 import shlex
 import time
 
+import docket
 import sheet
 
 @dataclass(frozen=True)
@@ -77,12 +78,17 @@ def select(model):
 
 LIMIT=select(os.environ.get("MODEL_NAME",""))
 
-def guide():
+def visual_for(instruction):
+    # The renderer only accepts pages under a named project mount.
+    return LIMIT is NEON and bool(docket.project_roots(instruction))
+
+
+def guide(with_detail):
     visual=("""
 * Use read_detail selectively on a project page or a crop for labels and
   symbols that text extraction omits. Prefer printed dimensions to scale.
   Locate the revision and legend. Verify ambiguous detail on another view.
-""" if LIMIT is NEON else "")
+""" if with_detail else "")
     return f"""
 * You have up to {LIMIT.actions} actions, {LIMIT.generated} generated tokens and about
   {LIMIT.seconds//60} minutes for the work phase. A call can stop after {LIMIT.per_call}
@@ -92,6 +98,10 @@ def guide():
   view or reverse a load path. Fix the design basis, units, scope and time
   origin before comparing alternatives. Recover context from the project
   when a citation is missing. Explain uncertainty without inventing evidence.
+* For multipart briefs, check each requested fact separately. Carry the
+  location and revision into each lookup. A preview can show two answers
+  to the first question and omit the second. Reopen the table with its
+  column headers or read the original passage before relying on a snippet.
 * For lists, check record identity, quantity and scope as well as totals.
   If useful, make separate UTF-8 CSV extracts in scratch space and call
   reconcile. Extract the reference independently from the source. Reopening
@@ -106,8 +116,8 @@ def guide():
   If a tool provides the only delivery channel, confirm receipt using it.
   Do not create unrequested files in the output folder.{visual}"""
 
-def specialized(tool):
-    return [register(tool)] + ([sheet.specification(tool)] if LIMIT is NEON else [])
+def specialized(tool, with_detail):
+    return [register(tool)] + ([sheet.specification(tool)] if with_detail else [])
 
 
 def register(tool):
@@ -170,6 +180,10 @@ async def switch_to_review(agent):
                     row["bytes"]>0 for row,path in zip(records,bench.names))):
             return False
     except (ValueError,KeyError,IndexError,TypeError):
+        return False
+    # An intact file can still be the untouched starter. Require proof
+    # of a change as well as structure before redirecting the last slot.
+    if not await bench.altered(agent):
         return False
     bench.ready=True
     agent.ledger.calls+=1

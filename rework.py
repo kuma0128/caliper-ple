@@ -86,6 +86,24 @@ def amend(src, text, allowed):
     return result
 
 
+def syntax_site(text):
+    """A complete, explicitly closed program may merit one line repair."""
+    if not (text.lstrip().startswith("<python>") and text.rstrip().endswith("</python>")
+            and text.count("<python>")==text.count("</python>")==1):
+        return "",()
+    src=workshop.source(text)
+    if not src or len(src)>harness.LIMIT.script_chars:
+        return "",()
+    try:
+        compile(src,"<project>","exec",dont_inherit=True)
+    except SyntaxError as exc:
+        if exc.lineno and 1<=exc.lineno<=len(src.splitlines()):
+            return src+"\n",(exc.lineno,)
+    except (ValueError,TypeError,OverflowError,RecursionError):
+        pass
+    return "",()
+
+
 class Rework(workshop.Workshop):
     def __init__(self, instruction, visible):
         super().__init__(instruction)
@@ -95,8 +113,7 @@ class Rework(workshop.Workshop):
     def budget(self, agent):
         left = agent.session.time_left()
         state = agent.ledger
-        return (self.repairs<2 and self.parsed and self.previous and
-                self.result.startswith("exit code ") and not self.result.startswith("exit code 0\n") and
+        return (self.repairs<2 and not self.ready and
                 state.calls<harness.LIMIT.actions-4 and state.output_tokens<.81*harness.LIMIT.generated and
                 harness.LIMIT.elapsed(state)<.79*harness.LIMIT.seconds and
                 (left is None or left > agent.finish_margin+170))
@@ -119,12 +136,12 @@ class Rework(workshop.Workshop):
                 {"role":"user","content":(
                     f"BRIEF\n{brief}\n\nPROJECT OBSERVATIONS\n{evidence}\n\n"
                     f"YOUR PROGRAM. Line numbers start at one.\n{excerpt}\n"
-                    f"FAILED RUN\n{trace[-2400:]}\n\n"
+                    f"COMPILATION OR EXECUTION FAILURE\n{trace[-2400:]}\n\n"
                     "Reply ONLY with one to five small edits against the displayed original lines. "
                     "For example, to replace lines 7 through 8 inclusive with a single statement, output\n"
                     "<edit 7 8>\n        total = sum(values)\n</edit>\n"
                     "Match the original indentation. No line numbers or commentary in replacement code. "
-                    "The entire program runs again from the original working directory. Preserve good results. "
+                    "The entire program runs from the original working directory after syntax validation. Preserve good results. "
                     "Do not edit outside the displayed ranges. If needed, return SKIP."
                 )}
             ]
@@ -143,19 +160,27 @@ class Rework(workshop.Workshop):
         report = await super().run(agent,text)
         if not self.budget(agent):
             return report
-        points = locate(self.previous,self.result)
-        excerpt,allowed = window(self.previous,points)
+        if self.parsed and self.result.startswith("exit code ") and not self.result.startswith("exit code 0\n"):
+            src=self.previous
+            points=locate(src,self.result)
+            failure="runtime"
+        elif not self.parsed and self.result.startswith("Syntax error on line "):
+            src,points=syntax_site(text)
+            failure="syntax"
+        else:
+            return report
+        excerpt,allowed = window(src,points)
         if not excerpt:
             return report
         self.repairs += 1
         change = await self.propose(agent,excerpt,self.result)
-        updated = amend(self.previous,change,allowed)
+        updated = amend(src,change,allowed)
         runnable = False
         if updated:
             agent.ledger.calls += 1
             report = await super().run(agent,"<python>\n"+updated+"</python>")
             runnable = self.parsed and self.result.startswith("exit code 0\n")
-            report = ("The generator was revised after a runtime error and rerun. "
+            report = (f"The generator was revised after a {failure} error and executed. "
                       "Use the latest script for subsequent work.\n"+report)
         await agent.session.log(f"line repair accepted: {bool(updated)}, ran: {runnable}")
         return report

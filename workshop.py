@@ -11,6 +11,7 @@ import shlex
 from pathlib import Path, PurePosixPath
 import docket
 import harness
+import taskbridge
 
 # Only note unambiguous path-like strings, not arbitrary URLs or shell input.
 DESTINATION = re.compile(
@@ -34,16 +35,18 @@ def mentioned(instruction):
 
 def join_code(start, more):
     """Remove duplicate fences at a model-call boundary, preserving indentation."""
+    more = re.sub(r"^\s*<python>", "", more, count=1)
     more = re.sub(r"^\s*```(?:python3?|py)?[ \t]*\n", "", more, count=1, flags=re.I)
-    if not start.endswith("\n") and not more.startswith("\n") and start.rstrip().endswith((")",":","]","}")):
-        combined = start+"\n"+more
-        if extract(combined)[1] and not extract(start+more)[1]:
-            return start+more
-        return combined
-    return start+more
+    exact = start + more
+    if not start.endswith("\n") and not more.startswith("\n") and extract(exact)[1]:
+        separated = start + "\n" + more
+        if not extract(separated)[1]:
+            return separated
+    return exact
 
 
-def extract(text):
+def source(text):
+    """Normalize a generated Python block once for both checks and line numbers."""
     if "<python>" in text:
         text = text.partition("<python>")[2]
     text = text.partition("</python>")[0]
@@ -51,6 +54,11 @@ def extract(text):
     code = "\n".join(snippets).strip() if snippets else text.strip()
     if code.startswith("```"):
         code = code.partition("\n")[2].strip()
+    return code
+
+
+def extract(text):
+    code = source(text)
     if not code or len(code) > harness.LIMIT.script_chars:
         return "", "No usable Python block. Write a shorter, runnable program."
     try:
@@ -64,10 +72,32 @@ def extract(text):
 
 # Automatic packing is offered only for a single explicit absolute archive
 # destination. Do not overwrite standalone agent work or an input archive.
+# The "packed" marker holds the SHA-256 of the archive as last published here.
 PACK = r'''
 from pathlib import Path
-import json, os, sys, zipfile
+from shutil import copyfileobj, copymode
+import hashlib, json, os, sys, zipfile
 stage, dst = (Path(s) for s in sys.argv[1:])
+marker = stage.parent / "packed"
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+def conflict():
+    if not dst.exists():
+        return ""
+    if not marker.exists():
+        reason = f"An archive existed before packing. Kept {dst} to preserve its contents."
+    elif dst.is_file() and digest(dst) == marker.read_text().strip():
+        return ""
+    else:
+        reason = f"Kept {dst} because it changed after the last automatic pack."
+    return (f"{reason} Files staged in "
+            f"{stage} were NOT published. If the archive is final, leave it. Otherwise update it "
+            f"with normal tools, or merge its newer members into {stage} and move the archive to "
+            f"an unused name in {stage.parent} so the next successful build can repack.")
 def inventory():
     files = []
     if stage.is_symlink() or dst.is_symlink():
@@ -75,16 +105,17 @@ def inventory():
     for f in sorted(stage.rglob("*")):
         if f.is_symlink() or "__pycache__" in f.parts or f.name.startswith("."):
             continue
-        if f.is_file() and f.stat().st_size and stage.resolve() in f.resolve().parents:
+        if f.is_file() and stage.resolve() in f.resolve().parents:
             files.append((f, f.relative_to(stage).as_posix()))
     return files
 files = inventory()
-if not files:
+issue = conflict()
+if not any(f.stat().st_size for f, _ in files):
     print("No nonempty deliverables staged.")
 elif not dst.parent.parent.is_dir():
     print("Check the project root before publishing.")
-elif dst.exists() and not (stage.parent / "packed").exists():
-    print("An archive existed before packing. Verify it, preserving original data.")
+elif issue:
+    print(issue)
 else:
     dst.parent.mkdir(exist_ok=True)
     temp = stage.parent / "check.zip"
@@ -94,11 +125,115 @@ else:
     with zipfile.ZipFile(temp) as z:
         if z.testzip() is not None:
             raise ValueError("ZIP consistency failure")
-    from shutil import copyfile
-    copyfile(temp, dst)
-    (stage.parent / "packed").touch()
-    print("Packed", dst, dst.stat().st_size, "bytes", json.dumps([s for _,s in files])[:1700])
+    # Scratch may be another filesystem. Verify a copy beside the archive, then
+    # rename it. A stop before the marker is written reads as a conflict later.
+    swap = dst.parent / ("." + stage.parent.name + ".tmp")
+    pending = swap.open("xb")
+    try:
+        with pending, temp.open("rb") as source:
+            copyfileobj(source, pending)
+        checksum = digest(temp)
+        if digest(swap) != checksum:
+            raise ValueError("ZIP copy failure")
+        issue = conflict()
+        if not issue:
+            if dst.exists():
+                copymode(dst, swap)
+            os.replace(swap, dst)
+            marker.write_text(checksum)
+    finally:
+        if swap.is_file():
+            swap.unlink()
+    if issue:
+        print(issue)
+    else:
+        print("Packed", dst, dst.stat().st_size, "bytes", json.dumps([s for _,s in files])[:1700])
 '''
+
+# One bounded, read-only look at the named outputs. Prints [kind, size, SHA-256]
+# per path. Never follows a link, waits on a pipe or reads a private path.
+ORIGIN = r'''
+import hashlib, json, os, re, stat, sys
+each, spare = 32 << 20, 64 << 20
+flags = os.O_RDONLY
+for option in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_BINARY"):
+    flags |= getattr(os, option, 0)
+private = re.compile(r"(?i)^\.[^.]|(?:^|[ _.-])(?:graders?|evaluators?|secrets?|"
+                     r"credentials?|passwords?|private[-_ ]?key)(?:$|[ _.-])")
+def look(path):
+    global spare
+    size = parent = None
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    if not parts or any(p==".." or private.search(p) for p in parts):
+        return "private", None, ""
+    try:
+        # The task container runs Linux. Pin each parent directory. A link
+        # replacing any component cannot redirect the read after a check.
+        directory = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", 0)
+        parent = os.open("/" if path.startswith("/") else ".", directory)
+        for part in parts[:-1]:
+            if stat.S_ISLNK(os.lstat(part, dir_fd=parent).st_mode):
+                return "linked", None, ""
+            old, parent = parent, os.open(part, directory, dir_fd=parent)
+            os.close(old)
+        info = os.lstat(parts[-1], dir_fd=parent)
+        if stat.S_ISLNK(info.st_mode):
+            return "link", None, ""
+        if not stat.S_ISREG(info.st_mode):
+            return "special", None, ""
+        size = info.st_size
+        if size > min(each, spare):
+            return "large", size, ""
+        spare -= size
+        digest, left = hashlib.sha256(), size + 1
+        with os.fdopen(os.open(parts[-1], flags, dir_fd=parent), "rb") as f:
+            first = os.fstat(f.fileno())
+            if not stat.S_ISREG(first.st_mode):
+                return "special", None, ""
+            while left > 0:
+                block = f.read(min(left, 1 << 20))
+                if not block:
+                    break
+                digest.update(block)
+                left -= len(block)
+            last = os.fstat(f.fileno())
+        if (not os.path.samestat(info,first) or left != 1 or first.st_size != size or last.st_size != size
+                or first.st_mtime_ns != last.st_mtime_ns):
+            return "unstable", size, ""
+        return "file", size, digest.hexdigest()
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None, ""
+    except (OSError, ValueError):
+        return "unread", size, ""
+    finally:
+        if parent is not None:
+            os.close(parent)
+print(json.dumps([look(path) for path in sys.argv[1:]]))
+'''
+UNPROVEN = {
+    "link": "symbolic link, not followed", "linked": "inside a linked folder, not compared",
+    "special": "not a regular file", "private": "hidden or private path, not read",
+    "large": "too large to compare", "unread": "could not be read",
+    "unstable": "changed while being checked",
+}
+
+
+def standing(before, now):
+    """Label one file against its baseline row. Anything unproven stays unknown."""
+    sized = ("file", "large", "unread")
+    kind, size, digest = now
+    if kind == "missing":
+        return "missing"
+    if kind not in sized or size is None:
+        return "unknown: " + UNPROVEN[kind]
+    old, old_size, old_digest = before or ("", None, "")
+    if old == "missing":
+        return "new"
+    if old in sized and old_size is not None and old_size != size:
+        return "changed"
+    if digest and old_digest:
+        return "unchanged from input" if digest == old_digest else "changed"
+    return "unknown: " + UNPROVEN.get(kind, "no usable baseline")
 
 
 class Workshop:
@@ -116,12 +251,15 @@ class Workshop:
         self.last_report = ""
         self.ready = False
         self.parsed = False
+        self.cut = False
         self.sources = ""
         self.material = []
         self.card = ""
         self.previous = ""
         self.previous_path = ""
         self.probes = ""
+        # Baseline rows by name. None: no production step has run. {}: unavailable.
+        self.origin = None
         self.candidate_names = list(dict.fromkeys(re.findall(
             r"(?i)\b[\w-]+(?:[.][\w-]+)*\.(?:docx?|xlsx?|xlsm|odt|txt|md|pdf|csv|"
             r"json|geojson|png|zip|svg|py|ifc|pptx|dxf|tsv|html|xml|dwg)\b", instruction)))[:35]
@@ -136,8 +274,63 @@ class Workshop:
         self.folder = path
         return True
 
+    async def fingerprint(self, agent):
+        """Rows for the first twelve named files, or {} if the look failed."""
+        names = self.names[:12]
+        command = ("python3 -I - " + " ".join(map(shlex.quote, names)) +
+                   " <<'END_ORIGIN'\n" + ORIGIN + "\nEND_ORIGIN")
+        try:
+            result = await agent.bash(command, 25)
+            rows = json.loads(result.strip().splitlines()[-1])
+            if (result.startswith("exit code 0\n") and isinstance(rows, list)
+                    and len(rows) == len(names) and all(
+                        isinstance(row, list) and len(row) == 3 and
+                        (row[0] in ("file", "missing") or row[0] in UNPROVEN) for row in rows)):
+                return dict(zip(names, rows))
+        except (taskbridge.TaskError, RuntimeError, OSError, ValueError, TypeError, LookupError):
+            pass  # Cancellation is not caught.
+        return {}
+
+    async def altered(self, agent):
+        """True only if every named file is now provably new or changed."""
+        seen = await self.fingerprint(agent) if self.origin else {}
+        return bool(seen) and all(
+            standing(self.origin.get(name), row) in ("new", "changed") for name, row in seen.items())
+
+    async def delivery_warning(self, agent):
+        """Spend at most one existing review prompt on a concrete delivery gap."""
+        ledger = agent.ledger
+        if not self.origin or ledger.nudges or harness.LIMIT.close(ledger):
+            return ""
+        left = agent.session.time_left()
+        if ((left is not None and left - agent.finish_margin < 60)
+                or harness.LIMIT.seconds - harness.LIMIT.elapsed(ledger) < 60):
+            return ""
+        seen = await self.fingerprint(agent)
+        problems = []
+        for name, row in seen.items():
+            label = standing(self.origin.get(name), row)
+            if row[0] == "file" and row[1] == 0:
+                label = "empty"
+            if label in ("missing", "empty", "unchanged from input"):
+                problems.append(f"{name}: {label}")
+        if not problems:
+            return ""
+        ledger.nudges += 1
+        return ("Before handoff, a fresh check of paths in the brief found:\n"
+                + "\n".join(problems)[:1500] +
+                "\nDecide which are required outputs. A starter or example can legitimately remain "
+                "unchanged. Do not edit it just to affect this check. For a missing deliverable, "
+                "use the required channel and verify the result. Report any unresolved gap honestly "
+                "in the requested answer format.")
+
     async def begin(self, agent):
+        if self.names:
+            # The model has not acted yet. Later rows are compared with these.
+            self.origin = await self.fingerprint(agent)
         brief = agent.session.instruction
+        if len(brief)<=180:
+            return
         roots = docket.project_roots(brief)
         if not roots or not (self.report or self.names) or not await self.allocate(agent):
             return
@@ -158,7 +351,13 @@ class Workshop:
             f"book=json.load(open('{cache}')); paths=book['paths']\n"
             "# paths[i] is the full file path for index i below\n"
             "# for locator,text in docket.lines(paths[i]): ...   # streams PDF blocks, spreadsheet rows, docx and text\n"
-            "# book['notes'].get(str(i),{}) holds a few relevance-ranked hits, not the entire file.\n"
+            "# book['notes'].get(str(i),{}) holds up to seven hits. The preview shows at most two.\n"
+            "# Run a fresh lookup per question. Include the shared location and identifier each time.\n"
+            "from collections import Counter\n"
+            "import time\n"
+            "def lookup(i, question):\n"
+            "    terms = Counter(docket.tokens(question))\n"
+            "    return docket.excerpts(paths[i], terms, time.monotonic()+12)[1]\n"
         )
         self.sources = self.card + result.partition("\n")[2][:10800]
         agent.messages.append({"role":"user","content": self.sources[:6300]+
@@ -207,11 +406,28 @@ class Workshop:
                 ))[:1450]
                 return self.last_report
             return ""
-        q = " ".join(map(shlex.quote, self.names[:12]))
-        self.last_report = (await agent.bash(
-            'for f in '+q+'; do if test -s "$f"; then wc -c < "$f" | tr -d "\\n"; '
-            'printf " bytes in %s\\n" "$f"; else printf "not at %s\\n" "$f"; fi; done', 15
-        ))[:1500]
+        seen = await self.fingerprint(agent) if self.origin else {}
+        if seen:
+            lines = []
+            for name, row in seen.items():
+                size = row[1]
+                found = ("not at" if row[0] == "missing" else "no byte count for" if size is None
+                         else f"{size} bytes in" if size else "empty file at")
+                lines.append(f"{found} {name} [{standing(self.origin.get(name), row)}]")
+            listing = "\n".join(lines)
+            self.last_report = "exit code 0\n" + listing[:1900]
+            if len(listing) > 1900:
+                self.last_report += "\n[list shortened]"
+            if "[unchanged from input]" in listing:
+                self.last_report += (
+                    "\nUnchanged means identical to the file present before work began. It may be an "
+                    "unfilled template or a correct deliverable. Decide from the brief. Do not edit "
+                    "a file only to change this label.")
+        else:
+            # A failed probe is not evidence that anything was written.
+            # In particular, never fall back to following links with wc.
+            self.last_report = ("The file comparison is unavailable. Delivery status is unknown. "
+                                "Reopen the named outputs before handing off.")
         if len(self.names)>12:
             self.last_report += "\nOnly the first twelve names were checked. Inspect the rest separately."
         return self.last_report
@@ -219,6 +435,8 @@ class Workshop:
     async def request(self, agent):
         self.step += 1
         self.last = agent.ledger.calls
+        if self.origin is None:
+            self.origin = {}  # Too late for a baseline. The agent may have written files.
         status = await self.observe_files(agent)
         if not await self.allocate(agent):
             return ""
@@ -269,19 +487,40 @@ class Workshop:
             "Use pathlib and available libraries. Use the real source documents, not placeholders "
             "or speculative data. A transparent partial result is better than fabricated precision. "
             "Do not run external requests. Never touch system, evaluator or non-project data. "
-            "If no such deliverable is actually required reply SKIP."
+            "If no such deliverable is actually required reply <python>SKIP</python>."
         )
 
+    def recover(self, failure):
+        """Tell the agent where to resume without leaking exception contents."""
+        state = f"Production helper unavailable ({failure}) at pass {self.step}."
+        if self.folder:
+            state += f" Check scratch {self.folder} and staging {self.folder}/stage."
+        if self.previous_path:
+            state += f" Last script path: {self.previous_path}."
+        return (state + " Publication is unconfirmed. Use normal tools to check any "
+                "outputs, finish the work and verify the requested destination.")
+
     async def run(self, agent, text):
-        if text.strip().strip(".").upper() == "SKIP":
+        # The text that follows a failed pass may deliberately decline a new build.
+        # Retain the last program as context, never its result as a new observation.
+        self.parsed = False
+        self.result = ""
+        self.probes = ""
+        cut, self.cut = self.cut, False
+        if not cut and source(text).rstrip(".").strip().upper() == "SKIP":
             self.ready = True
             return "Continue using normal tools. Fulfil the original task."
-        program, issue = extract(text)
+        if cut:
+            program, issue = "", "Model output ended mid-build."
+        else:
+            program, issue = extract(text)
         file = f"{self.folder}/build{self.step}.py"
         self.parsed = not bool(issue)
         if issue:
             self.result = issue
-            if text:
+            if not text.strip():
+                self.result += " No visible code to save. No program executed."
+            else:
                 partial = f"{self.folder}/fragment{self.step}.txt"
                 await agent.session.write_file(partial, text[:harness.LIMIT.script_chars], append=False)
                 self.result += f" Incomplete text saved at {partial}. No program executed."
@@ -302,9 +541,15 @@ class Workshop:
         content = self.result
         if len(content)>3500:
             content = content[:1100] + "\n[...]\n" + content[-2300:]
+        stage = f"{self.folder}/stage"
         followup = (
-            "Check any file under stage. It is local only. For required uploads use the supplied "
-            "project tools and verify the destination. " if self.report else ""
+            f"Check any file under {stage}. It is local only. For required uploads use the supplied "
+            "project tools and verify the destination. " if self.report else
+            f"Staging folder {stage} feeds {self.archive}. A later successful build repacks it only "
+            "if this process packed the archive and it is unchanged since. Another build is not "
+            "guaranteed, so apply a final fix to the archive itself and mirror it in the staging "
+            "folder. Later builds keep an archive you edited and do not publish staged files over it. "
+            if self.archive else ""
         )
         return (
             f"Pass {self.step} ({file})\n{content}\n{status}\n{self.probes}\n"
@@ -375,7 +620,8 @@ class Workshop:
             {"role": "user", "content": context}
         ]
 
-    async def fabricate(self, agent, prompt, visible):
+    async def fabricate(self, agent, prompt, response_body):
+        self.cut = False
         messages = agent.messages
         before = agent.prompt_tokens
         ceiling = agent.output_ceiling
@@ -383,17 +629,21 @@ class Workshop:
             agent.messages = self.build_context(agent, prompt)
             agent.prompt_tokens = agent.estimate_prompt_tokens()
             draft = await agent.complete(tool_choice="none")
-            script = visible(draft.text)
-            if script and draft.finish == "length" and agent.ledger.output_tokens < .85*harness.LIMIT.generated:
+            script = response_body(draft.text)
+            self.cut = draft.finish == "length" and "</python>" not in script
+            if self.cut and script.strip() and agent.ledger.output_tokens < .85*harness.LIMIT.generated:
                 agent.messages.extend([
                     {"role":"assistant","content":script},
                     {"role":"user","content":
                      "Continue from the exact character of the cut. "
                      "Do not repeat prior code. Conclude with </python>."}
                 ])
-                rest = visible((await agent.complete(tool_choice="none")).text)
-                if rest:
-                    script = join_code(script,rest)
+                reply = await agent.complete(tool_choice="none")
+                rest = response_body(reply.text)
+                if rest.strip():
+                    script = join_code(script, rest)
+                    # A compiled prefix is not evidence of a finished calculation.
+                    self.cut = "</python>" not in script
             return script
         finally:
             agent.messages = messages

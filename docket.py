@@ -36,11 +36,43 @@ them filesystem avoid verify clearly needs needed include explicitly these
 such next complete supported supplied read summary schema""".split())
 
 
+# Also recognize widely used drawing IDs like "AHU 124", and keep
+# floor, grid and zone numbers that a word-only tokenizer would lose.
+KEY = re.compile(r"(?<![\w.-])([A-Z]{1,6})[ ]+(\d{2,6}[A-Za-z]?)(?!\w)|"
+                 r"(?i:\b(level|floor|grid|zone|area|type|phase|option|unit)\s+([0-9]{1,3}[a-z]?|[a-z])\b)")
+
+def linked_codes(text):
+    for m in KEY.finditer(text):
+        a,b,c,d=m.groups()
+        yield m.start(),m.end(),((a or c)+(b or d)).casefold()
+
+
 def split_codes(text):
     # Retain ordinary words in the caller. An explicit drawing/equipment
     # number may also be written as a single string on another sheet.
-    return [m[1]+m[2] for m in re.finditer(
+    return [w for _,_,w in linked_codes(text)] + [m[1]+m[2] for m in re.finditer(
         r"(?<![a-z0-9])([a-z]{1,7})[._/-](\d{1,7}[a-z]?)(?![a-z0-9])",text.casefold())]
+
+
+def term_spans(s, wanted):
+    """Every whole occurrence of a wanted term, as sorted offsets into s.
+
+    The patterns must stay in step with tokens() and split_codes().
+    """
+    lower=s.casefold()
+    spans=[]
+    for a in re.finditer(r"[a-z][a-z0-9]{2,34}",lower):
+        if a[0] in wanted:spans.append((a.start(),a.end(),a[0]))
+    for a in re.finditer(r"(?<![a-z0-9])([a-z]{1,7})[._/-](\d{1,7}[a-z]?)(?![a-z0-9])",lower):
+        word=a[1]+a[2]
+        if word in wanted:spans.append((a.start(),a.end(),word))
+    if len(lower)!=len(s):
+        # Folding can expand a character (a PDF "fi" ligature, sharp s) but
+        # never drops one, so equal lengths mean the offsets already agree.
+        at=[i for i,c in enumerate(s) for _ in c.casefold()]
+        spans=[(at[start],at[end-1]+1,w) for start,end,w in spans]
+    spans.extend((a,b,w) for a,b,w in linked_codes(s) if w in wanted)
+    return sorted(spans)
 
 
 def excerpt_window(s, weights, hit, limit=242):
@@ -48,27 +80,97 @@ def excerpt_window(s, weights, hit, limit=242):
         return s,hit
     # Evaluate windows at terms, not at every character. Leave room after
     # the locator for a quantity or an exception in the same record.
-    lower=s.casefold()
-    found={}
-    for a in re.finditer(r"[a-z][a-z0-9]{1,34}|(?<![a-z0-9])[a-z][._/-]\d{1,7}[a-z]?",lower):
-        word=a[0]
-        if word in hit:found.setdefault(word,(a.start(),a.end()))
-    for a in re.finditer(r"(?<![a-z0-9])([a-z]{1,7})[._/-](\d{1,7}[a-z]?)(?![a-z0-9])",lower):
-        word=a[1]+a[2]
-        if word in hit:found.setdefault(word,(a.start(),a.end()))
-    if not found:return s[:limit],()
-    ordered=sorted((start,end,w) for w,(start,end) in found.items())
+    count=dict.fromkeys(hit,0)
+    ordered=term_spans(s,count)
+    if not ordered:return s[:limit],()
     left=0;value=0.;best=-1.
     for right,(start,end,w) in enumerate(ordered):
-        value+=weights[w]
-        while left<right and end-ordered[left][0]>limit:
-            value-=weights[ordered[left][2]];left+=1
-        if value>best:
+        if not count[w]:value+=weights[w]
+        count[w]+=1
+        # Shed terms that no longer fit, and leading repeats: a second
+        # mention earns no weight, so it must not hold the window open.
+        while left<right and (end-ordered[left][0]>limit or count[ordered[left][2]]>1):
+            old=ordered[left][2];left+=1
+            count[old]-=1
+            if not count[old]:value-=weights[old]
+        # Ties keep the earliest window; the margin absorbs float drift.
+        if value>best+1e-9:
             best=value
             low=ordered[left][0];high=end
     pos=max(0,min(len(s)-limit,low-min(55,(limit-high+low)//3)))
-    return s[pos:pos+limit],tuple(w for start,end,w in ordered if pos<=start and end<=pos+limit)
+    visible=dict.fromkeys(w for start,end,w in ordered if pos<=start and end<=pos+limit)
+    return s[pos:pos+limit],tuple(visible)
 
+
+# A limited set of unit strings can help locate engineering quantities.
+# Numeric values here never enter a calculation or determine correctness.
+MEASURE = re.compile(
+    r"(?i)(?<![\w./-])(?:[+-]?\d[\d,]*(?:\.\d+)?|\.\d+)\s*"
+    r"(?:%|°(?:[cf])?|(?:[mkcguµμ]?pa|[kmg]?n|[kmg]?w(?:h)?|[km]?v(?:a)?|"
+    r"[kmg]?j|[km]?hz|[mk]?a|[cµμmk]?m|[mk]?g|[mk]?l|psi|kips?|lb[sf]?|"
+    r"ft|inches|inch|yd|gal|rpm|cfm|gpm|btu|knots?|deg)[²³23]?)"
+    r"(?![a-z0-9])"
+)
+
+
+# PDF extraction can concatenate unrelated records, repeated section labels
+# and nearby notes. Keep precise locators while competing at sentence scale.
+# Avoid splitting decimals, abbreviations, table cells and numbered lists.
+BREAK = re.compile(r"(?<!\b[A-Z])(?<!\b[Nn]o)(?<!\b[Ff]ig)(?<!\b[Rr]ef)[.!?]\s+(?=[A-Za-z])")
+
+
+def passages(text):
+    start=0
+    # Keep a short record whole. A decision often refers back to a name
+    # or tag in the preceding sentence, especially in a two-part question.
+    if len(text)>242:
+        for cut in BREAK.finditer(text):
+            end=cut.start()+1
+            if end-start<17:continue
+            if len(text)-end<18:break
+            yield text[start:end]
+            start=cut.end()
+    yield text[start:]
+
+# A passage that merely restates the request often shares more nouns with
+# it than the line that supplies an answer. Prefer observations, decisions,
+# units and scope boundaries. These are hints for ranking, never filters.
+VALUE = re.compile(r"(?<![\w./-])(?:\d[\d,.]*)(?![\w-])")
+DECISION = re.compile(
+    r"(?i)\b(?:approved|issued|confirmed|installed|recorded|measured at|as[- ]built|"
+    r"supersedes|replaces|accept\w*|clarif\w*|response|reply|recommend\w*|"
+    r"except\w*|instead|override\w*|exclu\w*|omit\w*|by others|responsib\w*)\b")
+OPEN = re.compile(
+    r"(?i)\?|^\s*(?:check|find|see|compare|verify|calculate|provide|what|which)\b|"
+    r"\b(?:tbd|await\w*|pending|propos\w*|draft|provisional|unconfirmed|"
+    r"subject to|on hold|to be confirmed|refer to|see (?:also|the|drawing|notes)|confirm|query|question)\b")
+TAG = re.compile(r"[a-z]\d")
+
+QUANTITATIVE=set("""size units capacity energy weight thickness span dimension length
+flow rate load spacing clearance diameter count quantity mass power area losses
+allowable height width total voltage pressure compare verify design forces volume""".split())
+
+RESPONSIBILITY=set("""scope inclusion exclusion inclusions exclusions excluded included
+obligations covers deductible contractual exception procurement alternative""".split())
+BOUNDARY=re.compile(r"(?i)\b(?:includ\w*|exclu\w*|obligation\w*|contractor|"
+                    r"responsib\w*|applies|assign\w*|allowance|others|no part|outside)\b")
+
+def content_weight(s,terms,quantitative,scope):
+    factor=1.
+    if MEASURE.search(s):factor=2. if quantitative else 1.30
+    elif VALUE.search(s):factor=1.58 if quantitative else 1.17
+    elif quantitative:factor=.70
+    # IDs already receive a per-term bonus. Limit the additional row
+    # bonus so a second, unnumbered question still has a chance to surface.
+    if any(TAG.search(w) for w in terms):factor*=1.30
+    if DECISION.search(s):factor*=1.55
+    if scope:
+        factor*=1.8 if BOUNDARY.search(s) else .83
+    if s.count('|')>=3:factor*=1.21
+    if not quantitative and re.search(r"(?i)\b(?:scope|contractor|supply only|not included|in lieu)\b",s):
+        factor*=1.26
+    if OPEN.search(s):factor*=.48
+    return factor
 
 def collect_rows(stream, query, stop, tokenize, *, rarity=True, preserve=True, status=True):
     seen=set()
@@ -77,41 +179,49 @@ def collect_rows(stream, query, stop, tokenize, *, rarity=True, preserve=True, s
     first=""
     for i,(loc,raw) in enumerate(stream):
         if i>38000 or (i%40==0 and time.monotonic()>=stop-.65):break
-        s=re.sub(r"\s+"," ",raw[:2000]).strip()
-        if len(s)<4 or s in seen:continue
-        seen.add(s)
-        if not first:first=loc+" "+s[:130]
-        hit=tuple(sorted(query.keys() & set(tokenize(s))))
-        if not hit and i>4:continue
-        rows.append((loc,s,hit))
-        freq.update(hit)
+        text=re.sub(r"\s+"," ",raw[:2000]).strip()
+        if not first and len(text)>=4:first=loc+" "+text[:130]
+        if len(seen)>=38000:break
+        for s in passages(text):
+            if len(s)<4 or s in seen:continue
+            seen.add(s)
+            hit=tuple(sorted(query.keys() & set(tokenize(s))))
+            if not hit and i>4:continue
+            rows.append((loc,s,hit))
+            freq.update(hit)
     # Use document frequencies, not raw counts. Stopping a scan early only
     # changes this file's ranking, never its source text or its file path.
     weights={}
+    prefixes={m[1] for w in freq if (m:=re.fullmatch(r"([a-z]{3,7})\d{1,7}[a-z]?",w))}
     for w,n in freq.items():
         bonus=min(5., math.log((len(seen)+.5)/(n+.5))) if rarity else 0.
-        weights[w]=query[w]*(.65+bonus)
+        weights[w]=query[w]*(1.65+0.60*bonus)
         if rarity and re.search(r"[a-z]\d",w):
             weights[w]*=1.65
+        if w in prefixes:weights[w]*=.25
     candidates=[]
     anchors={}
     retired={'archived','obsolete','withdrawn','void','retired','superseded','cancelled','canceled'}
     prior=retired|{'history','historical','previous','earlier','former','changes'}
     # A brief asking for a previous issue can need both versions.
     old_requested=prior.intersection(query)
+    # In a mixed brief, several measurement requests can outweigh one scope marker.
+    scope=bool(RESPONSIBILITY.intersection(query))
+    quantitative=len(QUANTITATIVE.intersection(query))>int(scope)
     for i,(loc,s,hit) in enumerate(rows):
         if i%128==0 and time.monotonic()>=stop:break
         clip,visible=excerpt_window(s,weights,hit)
         strength=1./(1.2+len(clip)/210)**.45
-        if re.search(r"(?<![a-zA-Z])\b\d",clip):strength*=1.23
-        if re.search(r"(?i)\b(?:shall|except|supersedes|revision|limit|maximum|deviation|exclud\w*)\b",clip):
-            strength*=1.10
+        strength*=content_weight(clip,visible,quantitative,scope)
         # A stale flag affects rank, never removes the text. Preserve the
         # full evidence if the request mentions a historical state.
         if status and not old_requested:
             tags=set(re.findall(r"[a-z]+",clip.casefold()))
-            if retired.intersection(tags) and not tags.intersection({'not','never','unless'}):
-                strength*=.76
+            if retired.intersection(tags) and ";" not in clip and not tags.intersection({'not','never','unless'}):
+                strength*=.62
+        # Answers often use fewer matching terms than a cross-reference.
+        # Diminishing returns keep a repeated title from crowding out facts.
+        strength/=max(1,len(visible))**.36
         total=strength*sum(weights[w] for w in visible)
         candidates.append((total,i,loc,clip,visible,strength))
         if preserve:

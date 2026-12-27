@@ -18,6 +18,27 @@ import sheet
 import raster
 
 project='/filesystem/fixture'
+def advertised():
+    h=serve.harness
+    old=h.LIMIT
+    try:
+        for profile in (h.NEON,h.LOCAL):
+            h.LIMIT=profile
+            for brief,mount in (("Use the project tools.",False),
+                                ("Read /filesystem/tests/.",False),
+                                ("Review /filesystem/fixture/.",True)):
+                s=Session()
+                s.instruction=brief
+                a=serve.Agent(s)
+                visible=mount and profile is h.NEON
+                names={t['function']['name'] for t in a.tools}
+                assert ('read_detail' in names)==visible
+                assert ('read_detail' in h.guide(a.with_detail))==visible
+                assert 'reconcile' in names
+    finally:
+        h.LIMIT=old
+
+
 class DrawingSession(Session):
     instruction=f"Read the drawing in {project}/, using the source file."
     def __init__(self,root):
@@ -120,6 +141,7 @@ async def trial(root):
     assert 'data:image/' not in str(agent.messages)
     print('PASS sheet',requests,'captures, 2 metered calls, 2 failures, 6 invalid inputs, 2 budget guards, no temporary files remain')
 async def main():
+    advertised()
     await serve.client.close()
     with TemporaryDirectory(prefix='fixture-') as td:
         drawings(Path(td))

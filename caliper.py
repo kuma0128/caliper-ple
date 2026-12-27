@@ -94,11 +94,11 @@ def compare(label, a, unit_a, b, unit_b, tolerance_percent, abs_tolerance_a=0):
         return "Invalid comparison; check numeric values, units and nonnegative tolerances."
 
 
-def definitions(tool):
+def definitions(tool, with_detail):
     text = {"type": "string"}
     num = {"type": "number"}
     return [
-        *harness.specialized(tool),
+        *harness.specialized(tool, with_detail),
         tool("survey", "Find source evidence in 1 to 5 named project PDFs, spreadsheets, "
              "docx or text files. Supply literal phrases to search for any of them, or [] "
              "for an overview. Limited excerpts with page, line or sheet numbers. "

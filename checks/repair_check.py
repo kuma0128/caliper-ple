@@ -102,6 +102,44 @@ async def simulate():
         assert case.prompt_tokens==915 and case.output_ceiling==6144
         assert case.messages==[{"role":"user","content":"initial"}]
     print("runtime scenarios 5/5 passed")
+async def boundary_cases():
+    # Reproduce a rejected edit followed by a deliberate decision to skip.
+    case=Fake()
+    bench=rework.Rework(case.instruction,lambda s:s)
+    bench.folder="/tmp/fabricate.abc12345"
+    bench.step=1
+    case.edits="SKIP"
+    failed="<python>\nweights=[2,4]\ntotal = sum(weight)\nprint(total)\n</python>"
+    await bench.run(case,failed)
+    assert case.trial==1 and not case.valid
+    bench.step=2
+    case.edits="<edit 2 2>\ntotal = sum(weights)\n</edit>"
+    await bench.run(case," SKIP.\n")
+    assert bench.ready and not bench.parsed and not bench.result
+    assert case.trial==1 and case.calls==5 and not case.valid
+    assert not any("build2.py" in k for k in case.stashed)
+    broken=failed.replace("sum(weight)","sum(weight))")
+    for name in ("closed","truncated","empty","near_deadline","reject","over_budget","wrong_line"):
+        case=Fake()
+        bench=rework.Rework(case.instruction,lambda s:s)
+        bench.folder="/tmp/fabricate.abc12345"
+        bench.step=1
+        text=broken
+        if name=="truncated":text=text.replace("</python>","")
+        if name=="empty":text="<python></python>"
+        if name=="near_deadline":case.left=201
+        if name=="reject":case.edits="SKIP"
+        if name=="over_budget":bench.repairs=2
+        if name=="wrong_line":case.edits="<edit 100 100>\npass\n</edit>"
+        await bench.run(case,text)
+        assert case.trial==int(name in ("closed","reject","wrong_line")),name
+        assert case.valid==bench.parsed==(name=="closed"),name
+        assert case.calls==5+int(name=="closed")
+        assert bool([p for p in case.stashed if p.endswith('.py')])==case.valid
+        assert case.messages==[{"role":"user","content":"initial"}]
+    print("skip and syntax boundaries 8/8 passed")
+
 if __name__=="__main__":
     visible_test()
     asyncio.run(simulate())
+    asyncio.run(boundary_cases())
