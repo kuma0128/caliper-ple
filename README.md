@@ -45,7 +45,7 @@ The reference is the earlier Qwen run’s search module. A hit needs visible evi
 | fresh_check | 336 | 213 | 266 | 330 | 333 |
 | transfer_check | 324 | 171 | 214 | 249 | 287 |
 
-In the last suite, the first two excerpts covered both parts of only 10 of 54 two-part questions, down from 32. Long minutes improved from 11 to 49 of 54. The model is prompted to look up each question separately. That mitigation has no measured task-score effect yet.
+In the last suite, the first two excerpts covered both parts of only 10 of 54 two-part questions, down from 32. Long minutes improved from 11 to 49 of 54. A follow-up gave the searcher the correct split and kept the shared location. With two excerpts in total, one per part covered 5 of 54 questions while the joint lookup covered 10. With four in total the figures were 14 and 20. All seven joint candidates covered 46. Caliper now asks the model to check the saved candidates first and search again for missing evidence. Following this advice has no measured task-score effect yet.
 
 ```sh
 set -eu

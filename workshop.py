@@ -352,7 +352,7 @@ class Workshop:
             "# paths[i] is the full file path for index i below\n"
             "# for locator,text in docket.lines(paths[i]): ...   # streams PDF blocks, spreadsheet rows, docx and text\n"
             "# book['notes'].get(str(i),{}) holds up to seven hits. The preview shows at most two.\n"
-            "# Run a fresh lookup per question. Include the shared location and identifier each time.\n"
+            "# First check all saved hits in the relevant source. Look up missing parts with shared IDs.\n"
             "from collections import Counter\n"
             "import time\n"
             "def lookup(i, question):\n"

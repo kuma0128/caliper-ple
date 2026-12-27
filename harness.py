@@ -98,10 +98,15 @@ def guide(with_detail):
   view or reverse a load path. Fix the design basis, units, scope and time
   origin before comparing alternatives. Recover context from the project
   when a citation is missing. Explain uncertainty without inventing evidence.
-* For multipart briefs, check each requested fact separately. Carry the
-  location and revision into each lookup. A preview can show two answers
-  to the first question and omit the second. Reopen the table with its
-  column headers or read the original passage before relying on a snippet.
+* For multipart briefs, account for each requested fact. A two-hit preview
+  can cover only one part. Check all saved hits in the relevant source
+  first. If evidence is missing, search that part with its location and
+  revision. Reopen the original passage or table with its column headers.
+* For runnable deliverables, exercise your saved entry point on a small
+  independent case through the requested interface. Check the returned
+  value, output or exported geometry against an expected result. A builder
+  can exit cleanly after writing a stub. For geometric conflicts, check
+  full extents and clearances in a common coordinate system.
 * For lists, check record identity, quantity and scope as well as totals.
   If useful, make separate UTF-8 CSV extracts in scratch space and call
   reconcile. Extract the reference independently from the source. Reopening
