@@ -2,11 +2,17 @@
 
 [Physical-Engineering’s Last Exam](https://www.kaggle.com/competitions/physical-engineerings-last-exam) asks an agent to work inside a project. Caliper keeps three questions separate. Did the program run? Did it deliver the requested file? Can a second calculation support what is in it?
 
+In one local run, every crane-hour subtotal in a construction schedule checked out. The nine-day plan would need 117 hours on one crane on its first day. A [verified 52-day example](study/figures/09-capacity.png) meets the issued links and daily resource caps. Other site constraints could require longer. [Run the audit and compare all 29 development tasks](study/README.md). The [committed answers](artifacts/) are the original Gemma baseline for 25 tasks. Four exports with application state are excluded. No live score is claimed for the sponsored model.
+
+[![Decision after build three](study/figures/01-architecture.png)](study/figures/01-architecture.png)
+
+The agent uses the runtime modules in the repository root. The separate `study/` directory contains offline diagnostics and a numerical certificate for a scheduling bound. No study result or development answer is an input to the agent.
+
 ## One task
 
 1. `serve.py` opens one WebSocket session. `harness.py` sets the model’s time and token limits. `workshop.py` records the initial state of up to 12 explicit output paths before the model acts.
 2. `docket.py` searches named project directories. The model sees two excerpts per source and can revisit the seven saved candidates, rerun a focused search or reopen the original. The index is incomplete. A later revision, a table heading or the second part of a question can be missing.
-3. `workshop.py` asks the same model for a program and runs it inside the task. `rework.py` can request a small patch near a failure. A successful build can package a staged ZIP. If the archive already existed or has since been edited separately, automatic packing leaves it in place.
+3. `workshop.py` asks the same model for a program and runs it inside the task. `rework.py` can request a small patch near a failure. After a successful build, Caliper can package staged files into a ZIP. If the archive already existed or has since been edited separately, automatic packing leaves it in place.
 4. The fourth build can become an independent check. The latest program must have succeeded, all plain outputs must reopen and each must be new or changed. A missing baseline, an archive or an outstanding error keeps the repair opportunity. Work can continue through normal tools.
 5. On an ordinary early finish, with time left for a review, Caliper can flag missing, empty or untouched paths once. Examples and valid starting files can legitimately stay unchanged. Uploads and other tool-only channels still need their own confirmation.
 
@@ -37,7 +43,7 @@ done
 
 ### Reproduce the excerpt comparison
 
-The reference is the earlier Qwen run’s search module. A hit needs visible evidence at the correct location. The first two suites guided development. Claude Opus 5.6 generated the last suite in an isolated folder without seeing either implementation. Both ranking versions were fixed before running it. The suites use a small number of templates, so the counts describe these generated trials.
+The reference is the earlier Qwen run’s search module. A hit needs visible evidence at the correct location. The first two suites guided development. Claude Opus 5.6 generated the last suite in an isolated folder without seeing either implementation. The scoring rule for ranking passages was fixed before running it. The suites use a small number of templates, so the counts describe these generated trials.
 
 | Suite | Trials | Reference top 2 | Current top 2 | Reference top 7 | Current top 7 |
 |---|---:|---:|---:|---:|---:|
@@ -73,6 +79,8 @@ uv run python -m kit validate ../caliper-ple
 uv run python -m kit artifacts ../caliper-ple
 uv run python -m kit check ../caliper-ple --cancel-test
 ```
+
+For a self-hosted reproduction of the current code, use the `study/g2` tag in a separate checkout and point the kit at a Gemma endpoint. The local configuration exercises the same code with the smaller limits. The Neon-specific settings were checked with a mock transport.
 
 For another [development run](https://github.com/google-research/ple/tree/40357c967e22240509792623c54ffd4a61e044d3/eval/README.md), use a separate checkout or specify `--no-export` to leave the entry’s existing files intact. The official export and model may be from different revisions under the [organizers’ guidance](https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/761330). [Ungraded trajectories](https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/767407) are excluded.
 
